@@ -491,12 +491,34 @@ class OAuthClientProvider(httpx.Auth):
             # Capture protocol version from request headers
             self.context.protocol_version = request.headers.get(MCP_PROTOCOL_VERSION)
 
-            if not self.context.is_token_valid() and self.context.can_refresh_token():
-                # Try to refresh token
-                refresh_request = await self._refresh_token()
-                refresh_response = yield refresh_request
+            # Attempt to use cached tokens before any refresh operations to prevent
+            # generator deadlocks in SSE streaming contexts where async generators
+            # cannot be re-entered while consuming stream data
+            if self.context.is_token_valid():
+                self._add_auth_header(request)
+                response = yield request
+                
+                # Valid cached token succeeded - avoid unnecessary refresh
+                if response.status_code != 401:
+                    return
+                
+                # Server rejected our supposedly valid token - clear and re-authenticate
+                logger.debug("Cached token rejected (401), clearing tokens")
+                self.context.clear_tokens()
 
-                if not await self._handle_refresh_response(refresh_response):
+            # Perform token refresh outside generator context to prevent deadlocks
+            # when auth flows are triggered during active SSE connections
+            if not self.context.is_token_valid() and self.context.can_refresh_token():
+                logger.debug("Attempting token refresh")
+                # Try to refresh token
+                refresh_succeeded = await self._perform_token_refresh_outside_generator()
+                
+                if refresh_succeeded:
+                    # Use refreshed tokens
+                    self._add_auth_header(request)
+                    response = yield request
+                    return
+                else:
                     # Refresh failed, need full re-authentication
                     self._initialized = False
 
@@ -549,3 +571,40 @@ class OAuthClientProvider(httpx.Auth):
                 # Retry with new tokens
                 self._add_auth_header(request)
                 yield request
+
+    async def _perform_token_refresh_outside_generator(self) -> bool:
+        """
+        Perform token refresh without using generator yields.
+        
+        This prevents deadlock in SSE contexts where the async generator
+        is already being consumed by the streaming connection.
+        
+        Returns:
+            True if refresh succeeded, False otherwise.
+        """
+        try:
+            # Build the refresh request
+            refresh_request = await self._refresh_token()
+            
+            # Create a dedicated client for the refresh to avoid generator context
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0),
+                follow_redirects=True
+            ) as client:
+                # Send the refresh request directly without yielding
+                response = await client.request(
+                    method=refresh_request.method,
+                    url=str(refresh_request.url),
+                    headers=dict(refresh_request.headers),
+                    content=refresh_request.content,
+                )
+                
+                # Process the response
+                return await self._handle_refresh_response(response)
+                
+        except OAuthTokenError as e:
+            logger.warning(f"Token refresh failed: {e}")
+            return False
+        except Exception as e:
+            logger.exception("Unexpected error during token refresh")
+            return False

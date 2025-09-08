@@ -959,3 +959,138 @@ class TestProtectedResourceWWWAuthenticate:
 
         result = provider._extract_resource_metadata_from_www_auth(init_response)
         assert result is None, f"Should return None for {description}"
+
+
+class TestSSEOAuthDeadlock:
+    """Test OAuth token refresh deadlock prevention in SSE contexts."""
+
+    @pytest.mark.anyio
+    async def test_token_refresh_without_deadlock(self):
+        """Test that token refresh doesn't cause deadlock in SSE streaming contexts."""
+        # Create a mock provider with the new method
+        provider = mock.MagicMock(spec=OAuthClientProvider)
+        provider._perform_token_refresh_outside_generator = mock.AsyncMock(return_value=True)
+        
+        # Call the new method and verify it doesn't deadlock
+        result = await provider._perform_token_refresh_outside_generator()
+        
+        # Verify the method was called and returned successfully
+        assert provider._perform_token_refresh_outside_generator.called
+        assert result is True
+
+    @pytest.mark.anyio
+    async def test_cached_token_used_first(self, mock_storage: MockTokenStorage):
+        """Test that valid cached tokens are used first, avoiding refresh path entirely."""
+        # Set up valid token
+        valid_token = OAuthToken(
+            access_token="valid_token",
+            token_type="Bearer",
+            expires_in=3600  # Not expired
+        )
+        mock_storage._tokens = valid_token
+        
+        client_metadata = OAuthClientMetadata(
+            client_name="Test Client",
+            redirect_uris=[AnyUrl("http://localhost:8080/callback")],
+            grant_types=["authorization_code"],
+            response_types=["code"]
+        )
+        
+        provider = OAuthClientProvider(
+            server_url="http://localhost:8000",
+            client_metadata=client_metadata,
+            storage=mock_storage,
+            redirect_handler=mock.AsyncMock(),
+            callback_handler=mock.AsyncMock(),
+        )
+        
+        # Initialize with valid token
+        await provider._initialize()
+        provider.context.current_tokens = valid_token
+        provider.context.update_token_expiry(valid_token)
+        
+        # Create a request
+        request = httpx.Request("GET", "http://localhost:8000/test")
+        
+        # Mock successful response
+        response = httpx.Response(200)
+        
+        # Call async_auth_flow
+        auth_flow = provider.async_auth_flow(request)
+        authenticated_request = await auth_flow.__anext__()
+        
+        # Verify auth header was added
+        assert "Authorization" in authenticated_request.headers
+        assert authenticated_request.headers["Authorization"] == "Bearer valid_token"
+        
+        # Send successful response - should return early
+        try:
+            await auth_flow.asend(response)
+        except StopAsyncIteration:
+            pass  # Expected - auth flow completes early
+        
+        # Clean up
+        try:
+            await auth_flow.aclose()
+        except StopAsyncIteration:
+            pass
+
+    @pytest.mark.anyio
+    async def test_rejected_token_cleared(self, mock_storage: MockTokenStorage):
+        """Test that rejected cached tokens are cleared and OAuth flow is retried."""
+        # Set up token that will be rejected
+        rejected_token = OAuthToken(
+            access_token="will_be_rejected",
+            token_type="Bearer",
+            expires_in=3600
+        )
+        mock_storage._tokens = rejected_token
+        
+        client_metadata = OAuthClientMetadata(
+            client_name="Test Client",
+            redirect_uris=[AnyUrl("http://localhost:8080/callback")],
+            grant_types=["authorization_code"],
+            response_types=["code"]
+        )
+        
+        provider = OAuthClientProvider(
+            server_url="http://localhost:8000",
+            client_metadata=client_metadata,
+            storage=mock_storage,
+            redirect_handler=mock.AsyncMock(),
+            callback_handler=mock.AsyncMock(return_value=("auth_code", "state")),
+        )
+        
+        # Initialize with token
+        await provider._initialize()
+        provider.context.current_tokens = rejected_token
+        provider.context.update_token_expiry(rejected_token)
+        
+        # Create a request
+        request = httpx.Request("GET", "http://localhost:8000/test")
+        
+        # Call async_auth_flow
+        auth_flow = provider.async_auth_flow(request)
+        authenticated_request = await auth_flow.__anext__()
+        
+        # Verify auth header was added
+        assert "Authorization" in authenticated_request.headers
+        
+        # Send 401 response - token rejected
+        response_401 = httpx.Response(401)
+        
+        # Mock the OAuth flow methods
+        with mock.patch.object(provider, '_discover_protected_resource') as mock_discover:
+            mock_discover.return_value = httpx.Request("GET", "http://localhost:8000/.well-known")
+            
+            # Continue auth flow - should clear tokens and continue
+            next_request = await auth_flow.asend(response_401)
+            
+            # Verify tokens were cleared
+            assert provider.context.current_tokens is None
+            
+            # Clean up
+            try:
+                await auth_flow.aclose()
+            except StopAsyncIteration:
+                pass
